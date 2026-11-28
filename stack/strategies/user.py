@@ -189,6 +189,8 @@ def compile_code(code: str, name: str) -> type[Strategy]:
     # 就 KeyError，被引擎/信号/模拟盘吞掉，表现为「从此不出信号」。全算只是慢一点。
     if "indicators" not in vars(cls):
         cls.indicators = None
+    # 模拟盘版本指纹必须对应实际编译的源码，而非之后可能被编辑的数据库记录。
+    cls._compiled_source = code
     return cls
 
 

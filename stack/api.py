@@ -741,7 +741,7 @@ def _do_create_account(req: PaperAccountReq) -> None:
                 # 必须按日期升序逐日推进：advance 会把 last_date 前移，
                 # 一旦先处理了最新日期，之前的日期都会被「已处理过」的守卫挡掉
                 for d in days:
-                    ev = paper.advance(as_of=d, verbose=False, account=req.account)
+                    ev = paper.advance(as_of=d, verbose=False, account=req.account, backfill=True)
                     if ev.get("skipped"):
                         continue
                     done += 1
@@ -872,3 +872,4 @@ async def favicon():
 
 if WEB_DIR.exists():
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+
