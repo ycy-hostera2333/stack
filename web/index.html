@@ -1109,8 +1109,11 @@ function renderPaperBar(){
 }
 
 async function loadPaperAccount(){
-  const s = await api('/api/paper/status?account='+encodeURIComponent(PP.acct));
-  const tr = await api('/api/paper/trades?account='+encodeURIComponent(PP.acct));
+  const account = PP.acct;
+  const s = await api('/api/paper/status?account='+encodeURIComponent(account));
+  const tr = await api('/api/paper/trades?account='+encodeURIComponent(account));
+  if(PP.acct !== account) return;
+  $('#pp-decay').innerHTML = '';
   $('#pp-acct-note').textContent = s.strategy
     ? `${s.strategy} · 建于 ${s.created_at||'—'} · 本金 ${num(s.initial_cash,0)}`
     + ` · ${s.max_positions} 仓 · 池前 ${s.top}`
@@ -1122,8 +1125,23 @@ async function loadPaperAccount(){
       同步好行情之后守护会把它推进到最新。</div>`;
     return;
   }
+  const fwd = s.forward;
+  const count = fwd.counts;
+  const fwdExcess = fwd.total_return!=null && fwd.benchmark_return!=null
+    ? fwd.total_return - fwd.benchmark_return : null;
+  let h = `<div class="card"><h2>前向验证 <b class="dim">${fwd.days} 个交易日</b></h2>
+    <div class="note">只统计开盘前已锁定策略、且在对应交易日收盘后当天写入的记录。
+    历史回补 ${count.backfill} 天 · 事后补跑 ${count.replay} 天 · 来源不明旧记录 ${count.legacy} 天。</div>`
+    + (fwd.segment_days ? `<div class="grid">` + [
+      ['最近连续前向', fwd.segment_days + ' 天', ''],
+      ['前向收益', spct(fwd.total_return), cls(fwd.total_return)],
+      ['同期沪深300', spct(fwd.benchmark_return), cls(fwd.benchmark_return)],
+      ['同期超额', spct(fwdExcess), cls(fwdExcess)],
+    ].map(([k,v,c])=>`<div class="kpi"><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`).join('')
+    + `</div><div class="note">${fwd.start} ~ ${fwd.end}。补跑或回补不计入这段收益。</div>`
+    : `<div class="note">还没有可计入的前向记录。</div>`) + `</div>`;
   const excess = s.benchmark_return==null ? null : s.total_return - s.benchmark_return;
-  let h = `<div class="card"><h2>前向表现 <b class="dim">${s.days} 个交易日</b></h2>
+  h += `<div class="card"><h2>模拟盘账本 <b class="dim">${s.days} 个交易日 · 含回补等</b></h2>
     <div class="grid">` + [
     ['净值', num(s.equity,0), ''],
     ['收益', spct(s.total_return), cls(s.total_return)],
@@ -1136,12 +1154,10 @@ async function loadPaperAccount(){
   ].map(([k,v,c])=>`<div class="kpi"><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`).join('')
   + `</div></div>`;
 
-  h += `<div class="card"><h2>净值曲线</h2><canvas id="pp-eq"></canvas>
+  h += `<div class="card"><h2>全账本净值曲线（非纯前向）</h2><canvas id="pp-eq"></canvas>
     <div class="legend"><span><i style="background:var(--accent)"></i>模拟盘</span>
     <span><i style="background:var(--dim)"></i>沪深300（归一到同一起点）</span></div>
-    <div class="note">${s.days < 20
-      ? '样本还太少，这条线说明不了任何问题。前向验证要的就是熬时间。'
-      : '这段记录一次性写下、之后不再改动，所以它没法事后调参。'}</div></div>`;
+    </div>`;
 
   if(s.holdings?.length)
     h += `<div class="card"><h2>当前持仓 ${s.holdings.length} 只</h2>
@@ -1171,7 +1187,7 @@ async function loadPaperAccount(){
 
   $('#pp-out').innerHTML = h;
   // 衰减报告要跑一次历史回测，样本不够时连请求都不发
-  if(s.days >= 20) loadDecay(s.days);
+  if(fwd.segment_days >= 20) loadDecay(fwd.segment_days);
   const C = s.curve;
   // 画布可能刚从 display:none 变可见，布局没完成时 clientWidth 还是 0，
   // drawChart 会直接返回、什么都不画。让出一帧再画（回测页同理）。
@@ -1184,10 +1200,12 @@ async function loadPaperAccount(){
 async function loadDecay(days){
   const box = $('#pp-decay');
   if(!box) return;
+  const account = PP.acct;
   box.innerHTML = `<div class="card dim">正在把前向这 ${days} 天放回历史分布里比对…
     （要跑一次历史回测，首次约半分钟）</div>`;
   try{
     const d = await api('/api/paper/decay?account='+encodeURIComponent(PP.acct));
+    if(PP.acct !== account) return;
     if(!d.enough){ box.innerHTML = `<div class="card dim">${esc(d.note||d.error||'')}</div>`; return; }
     const p = d.percentile, bp = d.bench_percentile;
     // 策略在低分位、大盘也在低分位 —— 那是市场，不是策略衰减。必须分得开。
@@ -1208,9 +1226,8 @@ async function loadDecay(days){
     ].map(([k,v,c])=>`<div class="kpi"><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`).join('')
     + `</div><div class="note">把前向这 ${d.days} 个交易日的收益，放回该策略历史上
       所有等长窗口的分布里排位。${verdict}<br>
-      这不是「模拟盘对回测」的校验——那两者在同一区间上逐笔相等（自检有专门一项盯着），
-      相减恒为零。这里问的是另一件事：策略是不是已经不灵了。</div></div>`;
-  }catch(e){ box.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+      这里只是把前向表现放到历史分布中参考，不是逐笔撮合对账。</div></div>`;
+  }catch(e){ if(PP.acct === account) box.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
 }
 
 $('#pp-acct').onchange = e => {
@@ -1832,3 +1849,4 @@ loadStatus(); loadStrategies(); pollSync();
 </script>
 </body>
 </html>
+

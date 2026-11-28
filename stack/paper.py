@@ -1,8 +1,7 @@
 """前向模拟盘：逐日推进的虚拟账户，把每天的决策落库。
 
-和回测的区别在于**不可回溯**：每天的买卖在当天记录、之后不再改动。
-回测可以反复重跑、反复调参，所以它证明不了策略有效；模拟盘的记录是一次性的，
-半年后回看时，那就是真正没被人看过的未来数据。
+只有策略在开盘前已锁定、并在交易日当天收盘后写入的账本行才计作前向。
+历史回补、事后补跑和无法验证来源的旧记录都保留，但不混入前向统计。
 
 撮合口径与回测引擎完全一致：
   前一交易日收盘产生信号 → 当日开盘成交 → 当日收盘计价
@@ -14,9 +13,11 @@
 """
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import re
-from datetime import datetime
+from datetime import datetime, time, timedelta, timezone
 
 import pandas as pd
 
@@ -28,6 +29,10 @@ from .strategies.base import blend_score_fields
 
 DEFAULT_ACCOUNT = "default"
 _NAME_RE = re.compile(r"^[\w一-龥-]{1,32}$")
+_MARKET_TZ = timezone(timedelta(hours=8))
+_OPEN = time(9, 30)
+_CLOSED = time(15, 5)
+_KINDS = ("forward", "backfill", "replay", "legacy")
 
 # 每张表单独一条 DDL：迁移时要能只重建其中一张，整段 executescript 做不到这点。
 _DDL = {
@@ -57,7 +62,7 @@ CREATE TABLE IF NOT EXISTS paper_trade (
 CREATE TABLE IF NOT EXISTS paper_equity (
     account TEXT NOT NULL DEFAULT 'default',
     date TEXT NOT NULL, equity REAL, cash REAL, positions INTEGER,
-    bench REAL, note TEXT,
+    bench REAL, note TEXT, origin TEXT NOT NULL DEFAULT 'legacy', recorded_at TEXT,
     PRIMARY KEY (account, date)
 )""",
 }
@@ -104,9 +109,17 @@ def _migrate(c) -> None:
                   f"SELECT '{DEFAULT_ACCOUNT}',{cols} FROM {t}_old")
         c.execute(f"DROP TABLE {t}_old")
 
+    have = _table_cols(c, "paper_equity")
+    if have and "origin" not in have:
+        c.execute("ALTER TABLE paper_equity ADD COLUMN origin "
+                  "TEXT NOT NULL DEFAULT 'legacy'")
+    if have and "recorded_at" not in have:
+        c.execute("ALTER TABLE paper_equity ADD COLUMN recorded_at TEXT")
+
 
 def _init():
     with store.connect() as c:
+        c.execute("BEGIN IMMEDIATE")       # 迁移与 CLI/服务的首次访问串行
         _migrate(c)
         for ddl in _DDL.values():
             c.execute(ddl)
@@ -137,6 +150,32 @@ def _set(k, v, account: str = DEFAULT_ACCOUNT):
         c.execute("INSERT INTO paper_meta (account,key,value) VALUES (?,?,?) "
                   "ON CONFLICT(account,key) DO UPDATE SET value=excluded.value",
                   (account, k, str(v)))
+
+
+def _market_now() -> datetime:
+    return datetime.now(_MARKET_TZ)
+
+
+def _strategy_revision(strategy) -> str:
+    # 包括继承的实现以及实际生效的参数（含默认值），不依赖可变的策略名称。
+    sources = []
+    for cls in type(strategy).__mro__:
+        if cls is object:
+            continue
+        source = vars(cls).get("_compiled_source")
+        sources.append(source if source is not None else inspect.getsource(cls))
+    payload = json.dumps([sources, strategy.params], ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _origin(as_of: str, now: datetime, locked_at: str, backfill: bool) -> str:
+    if backfill:
+        return "backfill"
+    if as_of == now.date().isoformat() and now.time() >= _CLOSED and locked_at:
+        lock = datetime.fromisoformat(locked_at)
+        if lock.tzinfo is not None and lock < datetime.combine(now.date(), _OPEN, _MARKET_TZ):
+            return "forward"
+    return "replay"
 
 
 def list_accounts(include_internal: bool = False) -> list[dict]:
@@ -182,18 +221,20 @@ def reset(strategy: str = "regime_momentum", params: dict | None = None,
     """
     account = check_name(account)
     _init()
-    get_strategy(strategy, **(params or {}))      # 先校验参数合法
+    revision = _strategy_revision(get_strategy(strategy, **(params or {})))
+    now = _market_now()
     with store.connect() as c:
         for t in ("paper_holding", "paper_trade", "paper_equity", "paper_meta"):
             c.execute(f"DELETE FROM {t} WHERE account=?", (account,))
-    for k, v in [("strategy", strategy), ("params", json.dumps(params or {})),
-                 ("cash", cash), ("initial_cash", cash),
-                 ("max_positions", max_positions), ("top", top),
-                 ("max_hold_days", max_hold_days),
-                 ("renew_ranked", int(bool(renew_ranked))),
-                 ("last_date", ""), ("created_at",
-                                     datetime.now().strftime("%Y-%m-%d %H:%M:%S"))]:
-        _set(k, v, account=account)
+        meta = [("strategy", strategy), ("params", json.dumps(params or {})),
+                ("cash", cash), ("initial_cash", cash),
+                ("max_positions", max_positions), ("top", top),
+                ("max_hold_days", max_hold_days),
+                ("renew_ranked", int(bool(renew_ranked))), ("last_date", ""),
+                ("created_at", now.strftime("%Y-%m-%d %H:%M:%S")),
+                ("strategy_revision", revision), ("strategy_locked_at", now.isoformat())]
+        c.executemany("INSERT INTO paper_meta (account,key,value) VALUES (?,?,?)",
+                      [(account, k, str(v)) for k, v in meta])
     return status(account=account)
 
 
@@ -215,7 +256,7 @@ def _holdings(account: str = DEFAULT_ACCOUNT) -> dict:
 
 
 def advance(as_of: str | None = None, verbose: bool = True,
-            account: str = DEFAULT_ACCOUNT) -> dict:
+            account: str = DEFAULT_ACCOUNT, *, backfill: bool = False) -> dict:
     """推进一个交易日。返回当日发生的事情。
 
     as_of 省略时取本地库里最后一个**已收盘**的交易日。已处理过的日期会跳过，
@@ -225,15 +266,15 @@ def advance(as_of: str | None = None, verbose: bool = True,
     if not _meta("strategy", account=account):
         raise RuntimeError(f"账户 {account} 还没初始化，先运行：stack.cli paper init")
 
-    from .data import source
+    now = _market_now()
+    today = now.date().isoformat()
     days = store.trading_days()
     if not days:
         raise RuntimeError("本地没有行情数据")
 
     if as_of is None:
         as_of = days[-1]
-        today = datetime.now().strftime("%Y-%m-%d")
-        if as_of == today and not source.market_closed_today():
+        if as_of == today and now.time() < _CLOSED:
             as_of = days[-2] if len(days) > 1 else None
         # 残日（同步中断留下的几行）不能拿来建仓：其余几千只会被判成停牌，
         # 模拟盘会照着一份残缺的候选名单下单，而且不报错。
@@ -251,6 +292,8 @@ def advance(as_of: str | None = None, verbose: bool = True,
                                f"{complete}），不能拿残日建仓"}
     if as_of is None:
         return {"skipped": "没有已收盘的交易日"}
+    if as_of > today or (as_of == today and now.time() < _CLOSED):
+        return {"skipped": f"{as_of} 尚未收盘，不能推进"}
 
     last = _meta("last_date", "", account=account)
     if last and as_of <= last:
@@ -263,6 +306,12 @@ def advance(as_of: str | None = None, verbose: bool = True,
 
     strat = get_strategy(_meta("strategy", account=account),
                          **json.loads(_meta("params", "{}", account=account)))
+    revision = _strategy_revision(strat)
+    pinned = _meta("strategy_revision", account=account)
+    locked_at = _meta("strategy_locked_at", "", account=account)
+    if pinned and pinned != revision:
+        raise RuntimeError(f"账户 {account} 的策略源码或有效参数已变更；请恢复原版本，"
+                           "或新建账户验证新版。既有记录未改动。")
     cash = float(_meta("cash", account=account))
     max_pos = int(_meta("max_positions", account=account))
     top = int(_meta("top", account=account))
@@ -292,8 +341,11 @@ def advance(as_of: str | None = None, verbose: bool = True,
         if len(g) < 130 or prev not in bars[code].index:
             continue
         try:
-            d = strat.prepare(g)
-            d.index = idx
+            signal_bars = g.loc[idx <= prev]
+            if len(signal_bars) < 130:
+                continue
+            d = strat.prepare(signal_bars)
+            d.index = idx.loc[signal_bars.index]
             sig[code] = {"entry": bool(strat.entry(d).loc[prev]),
                          "exit": bool(strat.exit(d).loc[prev]),
                          "score": float(strat.score(d).loc[prev]),
@@ -453,6 +505,21 @@ def advance(as_of: str | None = None, verbose: bool = True,
         bench = float(bd.sort_values("date")["close"].iloc[-1])
 
     with store.connect() as c:                  # 一个事务：要么整天落库，要么都不落
+        c.execute("BEGIN IMMEDIATE")
+        current = dict(c.execute("SELECT key,value FROM paper_meta WHERE account=? "
+                                 "AND key IN ('last_date','strategy_revision','strategy_locked_at')",
+                                 (account,)))
+        if (current.get("last_date", "") != last
+                or current.get("strategy_revision") != pinned
+                or current.get("strategy_locked_at", "") != locked_at):
+            raise RuntimeError(f"账户 {account} 在推进期间被其他进程更新，请重试")
+        written_at = _market_now()
+        # 跨过午夜才写入不得标为前向；老账户从本次写入起锁定。
+        origin = _origin(as_of, written_at, locked_at, backfill)
+        if not pinned:
+            c.executemany("INSERT INTO paper_meta (account,key,value) VALUES (?,?,?)",
+                          [(account, "strategy_revision", revision),
+                           (account, "strategy_locked_at", written_at.isoformat())])
         c.executemany("""INSERT INTO paper_trade (account,code,name,open_date,
             close_date,shares,open_price,close_price,pnl,pnl_pct,hold_days,
             open_reason,close_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -464,11 +531,11 @@ def advance(as_of: str | None = None, verbose: bool = True,
             VALUES (?,?,?,?,?,?,?,?,0)""", bought)
         c.executemany("UPDATE paper_holding SET peak=?, hold_days=? "
                       "WHERE account=? AND code=?", updates)
-        c.execute("""INSERT OR REPLACE INTO paper_equity
-                     (account,date,equity,cash,positions,bench,note)
-                     VALUES (?,?,?,?,?,?,?)""",
+        c.execute("""INSERT INTO paper_equity
+                     (account,date,equity,cash,positions,bench,note,origin,recorded_at)
+                     VALUES (?,?,?,?,?,?,?,?,?)""",
                   (account, as_of, round(equity, 2), round(cash, 2), len(holds),
-                   bench, "" if regime_on else "择时空仓"))
+                    bench, "" if regime_on else "择时空仓", origin, written_at.isoformat()))
         c.executemany("INSERT INTO paper_meta (account,key,value) VALUES (?,?,?) "
                       "ON CONFLICT(account,key) DO UPDATE SET value=excluded.value",
                       [(account, "cash", str(cash)), (account, "last_date", as_of)])
@@ -476,6 +543,7 @@ def advance(as_of: str | None = None, verbose: bool = True,
     events["equity"] = round(equity, 2)
     events["cash"] = round(cash, 2)
     events["positions"] = len(holds)
+    events["origin"] = origin
     return events
 
 
@@ -543,16 +611,39 @@ def data_lag_days() -> int:
     按工作日数，不扣法定假日，所以长假之后会偏大——它的用途是提示「该同步了」，
     不需要精确。lag_days 答的是另一半（模拟盘落后本地库几天），两段都断得了。
     """
-    from .data import source
-
     complete = store.last_complete_day()
     if not complete:
         return 0
-    today = pd.Timestamp(datetime.now().strftime("%Y-%m-%d"))
+    now = _market_now()
+    today = pd.Timestamp(now.date())
     n = len(pd.bdate_range(pd.Timestamp(complete) + pd.Timedelta(days=1), today))
-    if n and not source.market_closed_today():
+    if n and now.time() < _CLOSED:
         n -= 1                      # 今天还没收盘，不算落后
     return max(0, n)
+
+
+def _forward_summary(eq: pd.DataFrame, initial_cash: float) -> dict:
+    counts = {kind: int((eq["origin"] == kind).sum()) for kind in _KINDS}
+    indices = eq.index[eq["origin"] == "forward"].tolist()
+    out = {"counts": counts, "days": counts["forward"],
+           "segment_days": 0, "start": None, "end": None,
+           "total_return": None, "benchmark_return": None}
+    if not indices:
+        return out
+    # 只比较最近一段连续的前向记录。补算日切断区间，不能跨过去计收益。
+    end = start = indices[-1]
+    while start > 0 and eq.at[start - 1, "origin"] == "forward":
+        start -= 1
+    first, last = eq.iloc[start], eq.iloc[end]
+    baseline = eq.iloc[start - 1] if start else None
+    capital = float(baseline["equity"]) if baseline is not None else initial_cash
+    bench_base = (baseline["bench"] if baseline is not None and
+                  pd.notna(baseline["bench"]) else _bench_base(str(first["date"])))
+    out.update(segment_days=end - start + 1, start=str(first["date"]), end=str(last["date"]),
+               total_return=float(last["equity"] / capital - 1) if capital > 0 else None,
+               benchmark_return=float(last["bench"] / bench_base - 1)
+               if bench_base and pd.notna(last["bench"]) else None)
+    return out
 
 
 def status(account: str = DEFAULT_ACCOUNT) -> dict:
@@ -574,9 +665,11 @@ def status(account: str = DEFAULT_ACCOUNT) -> dict:
            "max_hold_days": int(_meta("max_hold_days", 0, account=account) or 0),
            "renew_ranked": bool(int(_meta("renew_ranked", 0, account=account) or 0)),
            "created_at": _meta("created_at", account=account),
+           "strategy_revision": _meta("strategy_revision", account=account),
            "last_date": _meta("last_date", account=account),
            "days": len(eq), "holdings": hold.to_dict("records"),
            "closed_trades": len(tr)}
+    out["forward"] = _forward_summary(eq, init_cash)
     if out["strategy"]:
         out["lag_days"] = lag_days(account)
         out["data_lag_days"] = data_lag_days()
@@ -608,6 +701,7 @@ def status(account: str = DEFAULT_ACCOUNT) -> dict:
             "bench": [None if (x != x or not base) else round(init_cash * x / base, 2)
                       for x in bv.to_numpy(dtype=float)],
             "positions": [int(x) for x in eq["positions"]],
+            "origin": eq["origin"].tolist(),
         }
     if not tr.empty:
         out["win_rate"] = float((tr["pnl"] > 0).mean())
@@ -649,20 +743,27 @@ def decay_report(account: str = DEFAULT_ACCOUNT, min_days: int = 20,
     if not st.get("strategy"):
         return {"error": f"账户 {account} 不存在"}
 
-    days = st["days"]
+    forward = st["forward"]
+    days = forward["segment_days"]
     if days < min_days:
         return {"enough": False, "days": days, "min_days": min_days,
-                "note": f"前向只有 {days} 个交易日，不足 {min_days} 个。"
-                        "样本太短的分位数是纯噪声，不给结论。"}
+                "note": f"最近一段连续前向只有 {days} 个交易日，不足 {min_days} 个。"
+                        "历史回补、事后补跑和旧记录不计入。"}
 
-    key = f"decay_{days}"
+    strat = get_strategy(st["strategy"], **st["params"])
+    revision = _strategy_revision(strat)
+    if st["strategy_revision"] != revision:
+        return {"enough": False, "note": "当前策略版本与该账户的锁定版本不同，不能对账。"}
+    key = f"decay_v2_{forward['start']}_{forward['end']}_{years}_{revision}"
     if not refresh:
         cached = _meta(key, account=account)
         if cached:
             return json.loads(cached)
 
-    fwd = st["total_return"]
-    first = st["curve"]["dates"][0]
+    fwd = forward["total_return"]
+    if fwd is None:
+        return {"enough": False, "note": "前向区间起始净值不可用。"}
+    first = forward["start"]
     prior = store.trading_days(end=first)
     if len(prior) < days + 260:
         return {"enough": False, "days": days,
@@ -678,7 +779,6 @@ def decay_report(account: str = DEFAULT_ACCOUNT, min_days: int = 20,
     codes = uni["code"].tolist()[:st["top"]]
     names = dict(zip(uni["code"], uni["name"]))
 
-    strat = get_strategy(st["strategy"], **st["params"])
     cfg = engine.BacktestConfig(initial_cash=st["initial_cash"],
                                 max_positions=st["max_positions"],
                                 max_hold_days=st["max_hold_days"],
@@ -695,7 +795,7 @@ def decay_report(account: str = DEFAULT_ACCOUNT, min_days: int = 20,
 
     # 同期基准的分位：策略低分位 + 大盘也低分位 = 市场问题，不是策略问题
     bench_pct = None
-    fwd_bench = st.get("benchmark_return")
+    fwd_bench = forward["benchmark_return"]
     if fwd_bench is not None and "benchmark" in r.equity:
         b = r.equity["benchmark"].ffill().to_numpy(dtype=float)
         if np.isfinite(b).all() and len(b) > days:
@@ -729,3 +829,4 @@ def trades(account: str = DEFAULT_ACCOUNT, limit: int = 200) -> list[dict]:
                          "ORDER BY close_date DESC, id DESC LIMIT ?",
                          c, params=(account, limit))
     return df.to_dict("records")
+

@@ -296,7 +296,7 @@ def cmd_paper(args) -> None:
             # 一旦先处理了最新日期，之前的日期都会被「已处理过」的守卫挡掉
             done = 0
             for d in store.trading_days(start=args.since):
-                ev = paper.advance(as_of=d, verbose=False, account=acct)
+                ev = paper.advance(as_of=d, verbose=False, account=acct, backfill=True)
                 if not ev.get("skipped"):
                     done += 1
             print(f"  已回补 {done} 个交易日")
@@ -314,7 +314,14 @@ def cmd_paper(args) -> None:
     print(f"\n{'─'*60}")
     print(f"  模拟盘 {st['account']} · {st['strategy']}   建于 {st['created_at']}")
     print(f"{'─'*60}")
-    print(f"  本金 {st['initial_cash']:>12,.0f}      运行 {st['days']} 个交易日")
+    print(f"  本金 {st['initial_cash']:>12,.0f}      账本 {st['days']} 个交易日（含回补等）")
+    fwd = st["forward"]
+    counts = fwd["counts"]
+    print(f"  前向 {fwd['days']} 天 · 历史回补 {counts['backfill']} 天 · "
+          f"事后补跑 {counts['replay']} 天 · 来源不明 {counts['legacy']} 天")
+    if fwd["total_return"] is not None:
+        print(f"  最近连续前向 {fwd['start']} ~ {fwd['end']}（{fwd['segment_days']} 天）"
+              f"  收益 {fwd['total_return']:+.2%}")
     if "equity" in st:
         print(f"  净值 {st['equity']:>12,.0f}      收益 {st['total_return']:+.2%}"
               f"      回撤 {st['max_drawdown']:.2%}")
@@ -342,8 +349,6 @@ def cmd_paper(args) -> None:
               "否则模拟盘推不动。")
     if not lag and not stale:
         print("  已追平到最新交易日。")
-    print(f"  这些记录一旦写下就不再改动——半年后回看时，")
-    print(f"  它才是真正没被调过参的未来数据。")
 
 
 def cmd_factors(args) -> None:
@@ -548,3 +553,4 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
