@@ -598,7 +598,8 @@ def lag_days(account: str = DEFAULT_ACCOUNT) -> int:
         return 0
 
 
-def _data_gate(account: str) -> str | None:
+def data_gate(account: str = DEFAULT_ACCOUNT) -> str | None:
+    """返回首个待推进日的阻塞原因；可以推进或没有待处理日时返回 None。"""
     try:
         end = _closed_through(_market_now())
         pending = _pending_days(account, _meta("last_date", "", account=account), end)
@@ -685,7 +686,7 @@ def status(account: str = DEFAULT_ACCOUNT) -> dict:
     out["forward"] = _forward_summary(eq, init_cash)
     if out["strategy"]:
         out["lag_days"] = lag_days(account)
-        out["data_gate"] = _data_gate(account)
+        out["data_gate"] = data_gate(account)
         out["data_lag_days"] = data_lag_days()
     if not eq.empty:
         e = eq["equity"].to_numpy()

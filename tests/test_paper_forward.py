@@ -3,14 +3,16 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pandas as pd
 
-from stack import paper
+from stack import cli, paper
 from stack.data import session_quality, store
 from stack.strategies.user import compile_code
 
@@ -164,6 +166,28 @@ class PaperForwardTest(unittest.TestCase):
             c.execute("DELETE FROM market_session")
         with self.assertRaisesRegex(session_quality.DataGap, "独立交易日历"):
             self.run_at("2025-04-30 16:00", paper.catch_up)
+
+    def test_cli_paper_list_distinguishes_blocked_from_current(self):
+        self.new_account()
+
+        def listing(at):
+            out = StringIO()
+            with redirect_stdout(out):
+                self.run_at(at, cli.main, ["paper", "list"])
+            return out.getvalue()
+
+        self.run_at("2025-04-28 16:00", paper.catch_up)
+        self.assertIn("已最新", listing("2025-04-28 16:00"))
+        self.assertIn("2 个交易日", listing("2025-04-30 16:00"))
+        truncated = listing("2025-05-01 16:00")
+        self.assertIn("推进暂停", truncated)
+        self.assertNotIn("已最新", truncated)
+        with store.connect() as c:
+            c.execute("DELETE FROM market_session")
+        missing = listing("2025-04-30 16:00")
+        self.assertIn("推进暂停", missing)
+        self.assertIn("独立交易日历", missing)
+        self.assertNotIn("已最新", missing)
 
     def test_sync_accepts_current_and_legacy_akshare_names(self):
         rows = pd.DataFrame({"trade_date": pd.to_datetime(self.dates).date})

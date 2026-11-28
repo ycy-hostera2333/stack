@@ -272,12 +272,17 @@ def cmd_paper(args) -> None:
         if not rows:
             print("还没有任何模拟盘账户，先运行：paper init")
             return
-        print(f"{'账户':<16}{'策略':<20}{'建于':<21}{'最后处理':<12}落后")
+        print(f"{'账户':<16}{'策略':<20}{'建于':<21}{'最后处理':<12}推进状态")
         for r in rows:
-            lag = paper.lag_days(r["account"])
+            blocked = paper.data_gate(r["account"])
+            if blocked:
+                progress = f"推进暂停：{blocked}"
+            else:
+                lag = paper.lag_days(r["account"])
+                progress = f"{lag} 个交易日" if lag else "已最新"
             print(f"{r['account']:<16}{r['strategy'] or '':<20}"
                   f"{r['created_at'] or '':<21}{r['last_date'] or '—':<12}"
-                  + (f"{lag} 个交易日" if lag else "已最新"))
+                  + progress)
         return
 
     if args.action == "drop":
