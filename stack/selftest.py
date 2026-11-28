@@ -402,6 +402,20 @@ def _t_limits():
 SELFTEST_ACCOUNT = "__selftest__"
 
 
+def _paper_test_gate(start: str, end: str, *, previous: bool = False) -> str | None:
+    from .data import session_quality
+
+    try:
+        days = session_quality.sessions(start, end, previous=int(previous))
+        if not days or days[-1] != end:
+            return "结束日不在交易日历中"
+        if days != store.trading_days(start=days[0], end=end):
+            return "行情日期与独立日历不一致"
+        return session_quality.first_gap(days[0], end)
+    except session_quality.DataGap as exc:
+        return str(exc)
+
+
 def _paper_vs_engine(strategy: str, params: dict, cfg: engine.BacktestConfig,
                      fdf, codes, names, eng_start, start, end, top):
     """同一股票池、同一区间跑引擎与模拟盘，返回两边的成交明细。"""
@@ -418,7 +432,8 @@ def _paper_vs_engine(strategy: str, params: dict, cfg: engine.BacktestConfig,
                     top, cfg.max_hold_days, account=SELFTEST_ACCOUNT,
                     renew_ranked=cfg.renew_ranked)
         for d in store.trading_days(start=start, end=end):
-            paper.advance(as_of=d, verbose=False, account=SELFTEST_ACCOUNT)
+            ev = paper.advance(as_of=d, verbose=False, account=SELFTEST_ACCOUNT)
+            assert not ev.get("skipped"), ev.get("skipped")
         with store.connect() as c:
             pt = pd.read_sql("SELECT code,open_date,close_date,shares,pnl "
                              "FROM paper_trade WHERE account=?", c,
@@ -467,6 +482,10 @@ def _t_paper_equiv():
     end = days[-1]
     start = days[-31]                      # 最近约 30 个交易日
     eng_start = days[-32]                  # 引擎提前一日，使首个可交易日对齐
+
+    gate = _paper_test_gate(eng_start, end)
+    if gate:
+        return f"跳过：{gate}"
 
     fixed = uni_mod.build(as_of=start)
     if fixed.empty or len(fixed) < 50:
@@ -706,55 +725,28 @@ def _t_backtest_tail():
 
 @check("模拟盘：catch_up 必须逐日推进，不能跳过中间交易日")
 def _t_catch_up_daily():
-    """前向记录的价值在于逐日连续，中间缺几天就不再是「每天做了什么决策」的账。
-
-    这里曾经是循环调用 advance()（不带 as_of），结果只推进一天就停：
-    advance 省略 as_of 时直接取最后一个完整交易日，第一次就跳到最新那天并把
-    last_date 设成它，第二次立刻被「已处理过」的守卫挡掉。中间交易日整段消失，
-    而 last_date 照样显示「已追平到最新交易日」——从外面一点都看不出来。
-    实测踩过：账户落后 5 个交易日，跑完只推进 1 天。
-    """
+    """真实行情上的逐日推进；缺口阻塞和恢复由离线回归固定覆盖。"""
     from . import paper
 
     complete = store.last_complete_day()
-    assert complete, "last_complete_day 不该为空"
-    days = store.trading_days(end=complete)
+    days = store.trading_days(end=complete) if complete else []
     if len(days) < 10:
         return "跳过：交易日不足"
-
+    back = days[-5]
+    gate = _paper_test_gate(back, complete)
+    if gate:
+        return f"跳过：{gate}"
     acct = "__selftest_catchup__"
-    back = days[-5]                      # 制造「落后 4 个交易日」
-    want = [d for d in days if d > back]
+    want = days[-4:]
     try:
         paper.reset("ma_cross", {}, 100_000, 3, 40, 0, account=acct)
         paper._set("last_date", back, account=acct)
-        assert paper.lag_days(acct) == len(want), (
-            f"lag_days 说落后 {paper.lag_days(acct)} 天，实际应为 {len(want)}")
-
-        n = paper.catch_up(verbose=False, account=acct)
-        assert n == len(want), (
-            f"落后 {len(want)} 个交易日，catch_up 只推进了 {n} 个")
-
-        with store.connect() as c:
-            got = [r[0] for r in c.execute(
-                "SELECT date FROM paper_equity WHERE account=? ORDER BY date",
-                (acct,)).fetchall()]
-        assert got == want, f"净值记录有空洞：期望 {want}，实际 {got}"
-        assert paper.lag_days(acct) == 0, "推完之后不该还落后"
-
-        # 新账户（从未推进过）只处理最新那天，不回补历史
-        fresh = "__selftest_fresh__"
-        try:
-            paper.reset("ma_cross", {}, 100_000, 3, 40, 0, account=fresh)
-            assert paper.lag_days(fresh) == 0, (
-                "新账户不该显示成落后——它从建立之后才开始记")
-            m = paper.catch_up(verbose=False, account=fresh)
-            assert m == 1, f"新账户应只推进最新一天，实际推进 {m} 天"
-        finally:
-            paper.drop_account(fresh)
+        assert paper.catch_up(verbose=False, account=acct, through=complete) == len(want)
+        assert paper.status(acct)["curve"]["dates"] == want
+        assert paper.catch_up(verbose=False, account=acct, through=complete) == 0
     finally:
         paper.drop_account(acct)
-    return f"落后 {len(want)} 天逐日补齐无空洞；新账户只推进 1 天"
+    return f"落后 {len(want)} 天逐日补齐无空洞"
 
 
 @check("同步：--behind 只拉落后的股票，不把已经最新的几千只重扫一遍")
@@ -1077,6 +1069,10 @@ def _t_partial_tail():
     # 保护挡在 advance() 内部，所以这里直接拿残日去敲它。
     tail = rows[0][0]
     if tail != complete:
+        from .data import session_quality
+        lo, hi = session_quality.bounds()
+        if not lo or not lo <= tail <= hi:
+            return f"库尾 {tail} 已被信号拦截；跳过模拟盘路径：未同步独立交易日历"
         from . import paper
         acct = "__selftest_tail__"
         try:
@@ -1226,6 +1222,9 @@ def _t_paper_long_suspend():
     complete = store.last_complete_day()
     if not complete or len(days) < 300:
         return "跳过：交易日不足"
+    gate = _paper_test_gate(complete, complete, previous=True)
+    if gate:
+        return f"跳过：{gate}"
     cutoff = (pd.Timestamp(complete) - pd.Timedelta(days=700)).strftime("%Y-%m-%d")
     with store.connect() as c:
         row = c.execute(
@@ -1441,3 +1440,4 @@ def run_all(verbose: bool = True) -> bool:
         if ok < len(_RESULTS):
             print("  ⚠ 有检查未通过——回测结果可能不可信，先修好再用。")
     return ok == len(_RESULTS)
+

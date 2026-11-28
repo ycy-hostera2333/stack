@@ -584,6 +584,7 @@ _paper_daemon: dict = {
     "sync_backoff": 0, "next_sync_in": None, "sync_note": None,
 }
 _next_sync_at = 0.0                # 单调时钟上的下次允许同步时间
+_next_calendar_at = 0.0
 
 # 推进模拟盘（守护线程）和建账户回补（后台任务）必须互斥。回补是按日期升序
 # 一天天 advance 的，要几十秒到几分钟；这期间账户已经出现在 list_accounts() 里，
@@ -620,6 +621,7 @@ def _source_alive() -> bool:
 def _paper_tick() -> None:
     """一次自愈：数据落后就同步，然后把每个账户推进到最新。"""
     from . import paper
+    from .data import session_quality
 
     _paper_daemon["enabled"] = _paper_flag("enabled")
     _paper_daemon["auto_sync"] = _paper_flag("auto_sync")
@@ -629,10 +631,21 @@ def _paper_tick() -> None:
 
     _paper_daemon.update(running=True, error=None, phase="检查数据")
     try:
-        global _next_sync_at
+        global _next_sync_at, _next_calendar_at
+        now = time.monotonic()
+        _, calendar_end = session_quality.bounds()
+        if (_paper_daemon["auto_sync"] and now >= _next_calendar_at
+                and (not calendar_end or calendar_end < paper._closed_through(paper._market_now()))):
+            _next_calendar_at = now + 3600
+            try:
+                session_quality.sync_sessions()
+                _paper_daemon["calendar_error"] = None
+            except Exception as exc:
+                _paper_daemon["calendar_error"] = f"交易日历同步失败：{exc}"
+        elif calendar_end and calendar_end >= paper._closed_through(paper._market_now()):
+            _paper_daemon["calendar_error"] = None
         stale = paper.data_lag_days()
         _paper_daemon["data_lag"] = stale
-        now = time.monotonic()
         if stale and _paper_daemon["auto_sync"]:
             if now < _next_sync_at and not _source_alive():
                 wait = int((_next_sync_at - now) / 60)
@@ -680,6 +693,12 @@ def _paper_tick() -> None:
                 name = a["account"]
                 try:
                     adv[name] = paper.catch_up(verbose=False, account=name)
+                    creating = _paper_daemon.get("creating") or {}
+                    if creating.get("account") == name and creating.get("phase") == "回补暂停":
+                        last = paper._meta("last_date", "", account=name)
+                        end = paper._meta("backfill_through", account=name)
+                        if end and not paper._pending_days(name, last, end):
+                            creating.update(phase="完成", error=None)
                 except Exception as e:
                     # 一个账户炸了不能拖垮其他账户，但也绝不能吞掉——记下来给界面看
                     adv[name] = f"失败：{type(e).__name__}: {e}"
@@ -720,6 +739,7 @@ def _start_paper_daemon() -> None:
 def _do_create_account(req: PaperAccountReq) -> None:
     """新建账户并回补。回补要逐日推进，几十个交易日就是几十秒，所以走后台。"""
     from . import paper
+    from .data import session_quality
 
     try:
         with _paper_lock:                    # 与守护线程的推进互斥，见 _paper_lock
@@ -733,20 +753,14 @@ def _do_create_account(req: PaperAccountReq) -> None:
             _paper_daemon["creating"]["phase"] = "建立账户"
             paper.reset(req.strategy, req.params, req.cash, req.max_positions,
                         req.top, req.max_hold_days, account=req.account,
-                        renew_ranked=req.renew_ranked)
+                        renew_ranked=req.renew_ranked, backfill_start=req.since)
             if req.since:
-                days = store.trading_days(start=req.since)
-                _paper_daemon["creating"].update(phase="回补", total=len(days))
-                done = 0
-                # 必须按日期升序逐日推进：advance 会把 last_date 前移，
-                # 一旦先处理了最新日期，之前的日期都会被「已处理过」的守卫挡掉
-                for d in days:
-                    ev = paper.advance(as_of=d, verbose=False, account=req.account, backfill=True)
-                    if ev.get("skipped"):
-                        continue
-                    done += 1
-                    _paper_daemon["creating"]["done"] = done
+                _paper_daemon["creating"].update(phase="回补")
+                _paper_daemon["creating"]["done"] = paper.resume_backfill(req.account)
         _paper_daemon["creating"].update(phase="完成")
+    except session_quality.DataGap as exc:
+        _paper_daemon["creating"] = {
+            "account": req.account, "phase": "回补暂停", "error": str(exc)}
     except Exception as e:
         _paper_daemon["creating"] = {"account": req.account, "phase": "失败",
                                      "error": f"{type(e).__name__}: {e}"}
