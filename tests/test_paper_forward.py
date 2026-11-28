@@ -18,7 +18,9 @@ class PaperForwardTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.addCleanup(store.clear_cache)
-        self.enterContext(patch.object(store, "DB_PATH", Path(temp.name) / "paper.db"))
+        db_path_patch = patch.object(store, "DB_PATH", Path(temp.name) / "paper.db")
+        db_path_patch.start()
+        self.addCleanup(db_path_patch.stop)
         store.init_db()
         self.dates = pd.bdate_range(end="2025-04-30", periods=150).strftime("%Y-%m-%d").tolist()
         with store.connect() as c:
