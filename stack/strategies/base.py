@@ -151,34 +151,40 @@ class Strategy:
         }
 
 
+# 调整选股资格或排序时递增；模拟盘不能用新规则追加到旧前向账本。
+SELECTION_POLICY_REVISION = 1
+
+
+def cross_rank(mat: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """逐日横截面排名（股票 × 日期）：并列平均，单一有效值 0.5，无效值 0。"""
+    usable = valid & np.isfinite(mat)
+    ranks = pd.DataFrame(np.where(usable, mat, np.nan)).rank(axis=0, method="average")
+    n = usable.sum(axis=0)
+    pct = (ranks.to_numpy() - 1) / np.maximum(n - 1, 1)
+    return np.where(usable, np.where(n == 1, 0.5, pct), 0.0)
+
+
 def blend_score_fields(values: dict[str, dict[str, float]],
                        fields: list[tuple[str, float]]) -> dict[str, float]:
-    """把 {代码: {字段: 值}} 按字段做横截面百分位归一后加权合成，返回 {代码: 分数}。
-
-    打分型策略（声明了 score_fields 的）自己的 score() 只是返回 0 的占位符——
-    在策略内部只看得到单只股票的时序，在那里排序排的是时间维度、还会用到未来数据。
-    真正的合成必须在拿齐当日全部候选之后做，也就是回测引擎、模拟盘、每日信号
-    这三个地方各做一次。
-
-    漏掉任何一处都不会报错：候选全是 0 分，"按打分取前 N 名"静默退化成
-    "按代码序取前 N 名"。模拟盘和每日信号都曾经漏掉过。
-
-    口径与引擎的 _cross_rank 一致：有效值归一到 [0,1]，缺失记 0 分。
-    """
+    """用与回测相同的横截面规则合成单日分数。缺值字段仍计入权重分母。"""
     codes = list(values)
     if not codes:
         return {}
-    total = pd.Series(0.0, index=codes, dtype="float64")
+    total = np.zeros(len(codes))
+    valid = np.ones((len(codes), 1), dtype=bool)
     wsum = 0.0
     for col, w in fields:
-        v = pd.Series({c: values[c].get(col, float("nan")) for c in codes},
-                      dtype="float64")
-        pct = (v.rank(method="average") - 1) / max(v.notna().sum() - 1, 1)
-        total += w * pct.fillna(0.0)
+        v = np.array([values[c].get(col, np.nan) for c in codes], dtype=np.float64)
+        total += w * cross_rank(v[:, None], valid)[:, 0]
         wsum += w
     if wsum:
         total /= wsum
-    return {c: float(total[c]) for c in codes}
+    return dict(zip(codes, total.tolist()))
+
+
+def candidate_sort_key(score: float, code: str) -> tuple[float, str]:
+    """分数高的在前；同分或不可用分数按代码升序。"""
+    return (-score if np.isfinite(score) else np.inf, code)
 
 
 def _ensure_user_strategies() -> None:
@@ -272,3 +278,4 @@ def index_above_ma(dates: list[str], symbol: str = "IDX000300",
                   index=df["date"].dt.strftime("%Y-%m-%d"))
     above = s > s.rolling(n, min_periods=n).mean()
     return above.reindex(dates).ffill().fillna(False).astype(bool)
+

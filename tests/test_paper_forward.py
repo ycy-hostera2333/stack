@@ -11,11 +11,36 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 
-from stack import cli, paper
-from stack.data import session_quality, store
+from stack import cli, paper, signals
+from stack.backtest import engine
+from stack.data import session_quality, store, universe
+from stack.strategies import base as strategy_base
+from stack.strategies.base import Strategy, blend_score_fields, cross_rank
 from stack.strategies.user import compile_code
+
+
+class RankingFixture(Strategy):
+    defaults = {}
+    score_fields = [("factor_x", 3), ("factor_y", 1)]
+    sell_outsider = False
+
+    def warmup_bars(self):
+        return 130
+
+    def prepare(self, df):
+        code = df["code"].iloc[0]
+        x, y = {"600000": (10, 1), "600001": (np.nan, 2),
+                "600002": (20, 1.5)}[code]
+        return df.assign(factor_x=x, factor_y=y)
+
+    def entry(self, df):
+        return df["close"] > 0
+
+    def exit(self, df):
+        return (df["code"] == "600002") & self.sell_outsider
 
 
 class PaperForwardTest(unittest.TestCase):
@@ -239,6 +264,73 @@ class PaperForwardTest(unittest.TestCase):
                 self.assertEqual(paper.status("second")["days"], 0)
 
         self.run_at("2025-04-30 16:00", asyncio.run, scenario())
+
+    def test_common_factor_rank_ties_singletons_missing_and_mask(self):
+        mat = np.array([[7, 8, np.nan], [7, np.nan, -np.inf], [2, 99, np.inf]])
+        valid = np.ones(mat.shape, dtype=bool)
+        valid[2, 1] = False
+        expected = [[.75, .5, 0], [.75, 0, 0], [0, 0, 0]]
+        np.testing.assert_array_equal(cross_rank(mat, valid), expected)
+        np.testing.assert_array_equal(cross_rank(mat[::-1], valid[::-1]), expected[::-1])
+        self.assertEqual(blend_score_fields({
+            "600001": {"factor_y": 2},
+            "600000": {"factor_x": 10, "factor_y": 1},
+        }, RankingFixture.score_fields), {"600000": .375, "600001": .25})
+
+    def test_selection_rule_change_does_not_mix_ledger(self):
+        self.new_account()
+        before = paper.status()
+        with patch.object(strategy_base, "SELECTION_POLICY_REVISION", 99):
+            with self.assertRaisesRegex(RuntimeError, "选股规则版本已更新"):
+                self.run_at("2025-04-30 16:00", paper.advance, "2025-04-30")
+        self.assertEqual(paper.status()["days"], before["days"])
+        self.assertEqual(paper.status()["strategy_revision"], before["strategy_revision"])
+
+    def test_backtest_paper_and_signals_rank_the_same_eligible_symbols(self):
+        with store.connect() as c:
+            for code, amount in (("600001", 100_000_000), ("600002", 10_000_000)):
+                c.execute("INSERT INTO instruments(code,name,board,listed_date) VALUES (?,?,?,?)",
+                          (code, "测试", "沪主板", "2000-01-01"))
+                c.executemany(
+                    "INSERT INTO daily(code,date,open,high,low,close,volume,amount) "
+                    "VALUES (?,?,10,10.1,9.9,10,100000,?)",
+                    [(code, d, amount) for d in self.dates],
+                )
+        strat = RankingFixture()
+        self.assertEqual(set(universe.build(as_of="2025-04-29")["code"]), {"600000", "600001"})
+        result = engine.run(strat, ["600001", "600000"], "2025-04-28", "2025-04-30",
+                            engine.BacktestConfig(max_positions=1, max_hold_days=1))
+        self.assertEqual([trade.code for trade in result.trades], ["600000"])
+        self.assertIn("0.375", result.trades[0].open_reason)
+
+        with patch.object(paper, "get_strategy", return_value=strat):
+            for renewal in (False, True):
+                with self.subTest(renewal=renewal):
+                    account = f"selection-{int(renewal)}"
+                    self.run_at("2025-04-30 08:00", paper.reset, "fixture",
+                                account=account, max_positions=1, max_hold_days=1,
+                                renew_ranked=renewal)
+                    with store.connect() as c:
+                        c.execute(
+                            "INSERT INTO paper_holding VALUES "
+                            "(?, '600002', '池外持仓', 100, 10, '2025-04-28', '', 10, 0)",
+                            (account,),
+                        )
+                    ev = self.run_at("2025-04-30 16:00", paper.advance, "2025-04-30",
+                                     account=account)
+                    self.assertEqual([r["code"] for r in ev["sells"]], ["600002"])
+                    self.assertEqual([r["code"] for r in ev["buys"]], ["600000"])
+
+        store.add_position("600002", "池外持仓", 100, 10, "2025-04-28")
+        strat.sell_outsider = True
+        day = signals.generate(strat, as_of="2025-04-29")
+        self.assertEqual([(r["code"], r["score"]) for r in day["buys"]],
+                         [("600000", .375), ("600001", .25)])
+        self.assertEqual([r["code"] for r in day["sells"]], ["600002"])
+        held_only = signals.generate(strat, universe.UniverseFilter(min_amount=200_000_000),
+                                     as_of="2025-04-29")
+        self.assertEqual(held_only["buys"], [])
+        self.assertEqual([r["code"] for r in held_only["sells"]], ["600002"])
 
     def test_sync_accepts_current_and_legacy_akshare_names(self):
         rows = pd.DataFrame({"trade_date": pd.to_datetime(self.dates).date})

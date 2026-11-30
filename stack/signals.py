@@ -12,13 +12,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
+import numpy as np
 import pandas as pd
 
 from . import indicators as ind
 from .config import LOT_SIZE
 from .data import source, store, universe
 from .strategies import base as base_mod
-from .strategies.base import Strategy, blend_score_fields
+from .strategies.base import Strategy, blend_score_fields, candidate_sort_key
 
 
 @dataclass
@@ -90,15 +91,17 @@ def generate(strategy: Strategy, flt: universe.UniverseFilter | None = None,
         return {"error": "本地还没有行情数据，请先运行数据同步"}
 
     uni = universe.build(flt, as_of=as_of)
-    if uni.empty:
-        return {"error": "股票池为空，请放宽过滤条件或先同步行情"}
-
     name_map = dict(zip(uni["code"], uni["name"]))
     held = store.list_positions()
     held_codes = set(held["code"].astype(str)) if not held.empty else set()
+    for code, name in zip(held["code"], held["name"]):
+        name_map.setdefault(code, name or code)
 
     # 持仓可能已经掉出股票池（比如被 ST 了），但仍需要给出卖出提醒
-    codes = sorted(set(uni["code"]) | held_codes)
+    eligible_codes = set(uni["code"])
+    if not eligible_codes and not held_codes:
+        return {"error": "股票池为空，请放宽过滤条件或先同步行情"}
+    codes = sorted(eligible_codes | held_codes)
     # 只加载够算指标的窗口，不要拉全部历史（全市场几百万行，白等好几分钟）。
     # 窗口长度问策略要：参数可调的策略把慢线设到 250 时，需要的历史远超默认值。
     need_days = max(600, int(strategy.warmup_bars() * 1.5) + 60)
@@ -128,10 +131,7 @@ def generate(strategy: Strategy, flt: universe.UniverseFilter | None = None,
         fund_stale = fundamental.staleness(as_of)
 
     # 打分型策略的分数要等拿齐全部股票后再横截面合成，见 blend_score_fields。
-    # 排名的总体是**当日所有算得出指标的股票**，不只是满足 entry 的那些——
-    # 引擎（_cross_rank 按全部有效股票排）和模拟盘都是这个口径。原来只在买入候选
-    # 里排：多因子各自的百分位换了一个总体，加权和的先后就可能变，信号页给出的
-    # 前几名和回测/模拟盘在同一天会买的不是同一批。
+    # 用股票池中算得出信号的股票排名，不把仅为卖出提醒加载的持仓混进去。
     score_fields = list(getattr(strategy, "score_fields", None) or [])
     field_vals: dict[str, dict[str, float]] = {}
 
@@ -142,19 +142,23 @@ def generate(strategy: Strategy, flt: universe.UniverseFilter | None = None,
         try:
             d = strategy.prepare(g)
             row = d.iloc[-1]
-            if score_fields:
+            eligible = code in eligible_codes
+            entry = eligible and bool(strategy.entry(d).iloc[-1])
+            score = float(strategy.score(d).iloc[-1]) if eligible else 0.0
+            exit_ = bool(strategy.exit(d).iloc[-1])
+            if score_fields and eligible:
                 field_vals[code] = {col: float(row[col]) for col, _w in score_fields
                                     if col in row.index}
-            if regime_on and bool(strategy.entry(d).iloc[-1]) and code not in held_codes:
+            if regime_on and entry and code not in held_codes:
                 buys.append({
                     "code": code,
                     "name": name_map.get(code, code),
                     "price": round(float(row["close"]), 2),
-                    "score": float(strategy.score(d).iloc[-1]),
+                    "score": score,
                     "reason": strategy.reason(row, "BUY"),
                     "_row": row,
                 })
-            if code in held_codes and bool(strategy.exit(d).iloc[-1]):
+            if code in held_codes and exit_:
                 sells.append({
                     "code": code,
                     "name": name_map.get(code, code),
@@ -169,7 +173,7 @@ def generate(strategy: Strategy, flt: universe.UniverseFilter | None = None,
         scores = blend_score_fields(field_vals, score_fields)
         for b in buys:
             b["score"] = scores.get(b["code"], 0.0)
-    buys.sort(key=lambda x: -x["score"])
+    buys.sort(key=lambda x: candidate_sort_key(x["score"], x["code"]))
     buys = buys[: cfg.max_candidates]
     _fill_display_indicators(buys, raw)
     for b in buys:
@@ -181,7 +185,7 @@ def generate(strategy: Strategy, flt: universe.UniverseFilter | None = None,
         shares = int(budget / b["price"] // LOT_SIZE) * LOT_SIZE
         b["suggest_shares"] = shares
         b["suggest_amount"] = round(shares * b["price"], 2)
-        b["score"] = round(b["score"], 4)
+        b["score"] = round(b["score"], 4) if np.isfinite(b["score"]) else 0.0
         # 一手都买不起时必须说清楚。高价股（如 400 元/股需 4 万一手）在每仓预算
         # 之下会向下取整成 0 手——直接显示"建议 0 股"等于给了个无法执行的建议。
         b["affordable"] = shares > 0
@@ -232,3 +236,4 @@ def persist(result: dict) -> int:
                 "price": item["price"], "reason": item["reason"],
             })
     return store.log_signals(rows)
+

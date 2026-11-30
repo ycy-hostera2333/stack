@@ -1220,7 +1220,7 @@ async function loadDecay(days){
     const p = d.percentile, bp = d.bench_percentile;
     // 策略在低分位、大盘也在低分位 —— 那是市场，不是策略衰减。必须分得开。
     const verdict = bp!=null && Math.abs(p-bp) < 0.15
-      ? '与同期大盘分位接近，看不出策略本身在衰减——这段表现主要是市场给的。'
+      ? '与同期大盘分位接近，单靠这个报告无法区分市场环境与策略变化。'
       : (p < 0.25 ? '明显落在历史分布下沿，而大盘没有同步走弱。样本仍短，但值得盯着。'
       : p > 0.75 ? '落在历史分布上沿。短样本的高分位同样是噪声，别据此加码。'
       : '落在历史分布中段，没有异常。');
@@ -1236,7 +1236,7 @@ async function loadDecay(days){
     ].map(([k,v,c])=>`<div class="kpi"><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`).join('')
     + `</div><div class="note">把前向这 ${d.days} 个交易日的收益，放回该策略历史上
       所有等长窗口的分布里排位。${verdict}<br>
-      这里只是把前向表现放到历史分布中参考，不是逐笔撮合对账。</div></div>`;
+      历史回测固定用起始日股票池，模拟盘逐日重筛。分位仅供参考，不能单凭差异判断策略衰减。</div></div>`;
   }catch(e){ if(PP.acct === account) box.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
 }
 
