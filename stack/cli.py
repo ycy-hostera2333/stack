@@ -17,7 +17,7 @@ from datetime import datetime
 
 from . import signals as sig
 from .backtest import engine
-from .data import source, store, universe
+from .data import session_quality, source, store, universe
 from .strategies import all_strategies, get_strategy
 
 
@@ -32,10 +32,21 @@ def cmd_sync(args) -> None:
     t0 = time.time()
 
     if args.instruments or not (args.daily or args.index
-                                or args.fundamentals or args.audit):
+                                or args.fundamentals or args.audit or args.calendar):
         print("同步股票列表…")
         n = source.sync_instruments()
         print(f"  股票列表 {n} 只")
+
+    if args.calendar or args.daily or args.index:
+        _, calendar_end = session_quality.bounds()
+        if args.calendar or not calendar_end or calendar_end < datetime.now().date().isoformat():
+            try:
+                count, first, last = session_quality.sync_sessions()
+                print(f"独立交易日历：{count} 天（{first} ~ {last}）")
+            except Exception as exc:
+                print(f"独立交易日历同步失败（保留已有日历）：{exc}", file=sys.stderr)
+                if args.calendar:
+                    raise SystemExit(1)
 
     if args.delisted:
         from .data import tushare_source as tsrc
@@ -261,12 +272,17 @@ def cmd_paper(args) -> None:
         if not rows:
             print("还没有任何模拟盘账户，先运行：paper init")
             return
-        print(f"{'账户':<16}{'策略':<20}{'建于':<21}{'最后处理':<12}落后")
+        print(f"{'账户':<16}{'策略':<20}{'建于':<21}{'最后处理':<12}推进状态")
         for r in rows:
-            lag = paper.lag_days(r["account"])
+            blocked = paper.data_gate(r["account"])
+            if blocked:
+                progress = f"推进暂停：{blocked}"
+            else:
+                lag = paper.lag_days(r["account"])
+                progress = f"{lag} 个交易日" if lag else "已最新"
             print(f"{r['account']:<16}{r['strategy'] or '':<20}"
                   f"{r['created_at'] or '':<21}{r['last_date'] or '—':<12}"
-                  + (f"{lag} 个交易日" if lag else "已最新"))
+                  + progress)
         return
 
     if args.action == "drop":
@@ -284,7 +300,7 @@ def cmd_paper(args) -> None:
         params = json.loads(args.params) if args.params else {}
         paper.reset(args.strategy, params, args.cash, args.max_positions,
                     args.top, args.max_hold_days, account=acct,
-                    renew_ranked=args.renew_ranked)
+                    renew_ranked=args.renew_ranked, backfill_start=args.since)
         print(f"模拟盘 {acct} 已建立：{args.strategy}  本金 {args.cash:,.0f}  "
               f"{args.max_positions} 仓位  股票池前 {args.top} 只  "
               + (f"每 {args.max_hold_days} 日调仓" if args.max_hold_days
@@ -292,18 +308,20 @@ def cmd_paper(args) -> None:
               + ("（到期仍在前列则续持）" if args.renew_ranked else ""))
         if args.since:
             print(f"回补 {args.since} 至今…")
-            # 必须按日期升序逐日推进：advance 会把 last_date 前移，
-            # 一旦先处理了最新日期，之前的日期都会被「已处理过」的守卫挡掉
-            done = 0
-            for d in store.trading_days(start=args.since):
-                ev = paper.advance(as_of=d, verbose=False, account=acct, backfill=True)
-                if not ev.get("skipped"):
-                    done += 1
+            try:
+                done = paper.resume_backfill(acct)
+            except session_quality.DataGap as exc:
+                print(f"  回补暂停：{exc}。修复后用 paper run --account {acct} 续跑。")
+                raise SystemExit(1)
             print(f"  已回补 {done} 个交易日")
         return
 
     if args.action == "run":
-        n = paper.catch_up(account=acct)
+        try:
+            n = paper.catch_up(account=acct)
+        except session_quality.DataGap as exc:
+            print(f"模拟盘暂停：{exc}。未跨过缺口。")
+            raise SystemExit(1)
         print(f"推进了 {n} 个交易日" if n else "已是最新，无需推进")
 
     st = paper.status(account=acct)
@@ -347,7 +365,9 @@ def cmd_paper(args) -> None:
     if stale:
         print(f"  ⚠ 本地行情落后约 {stale} 个交易日，先跑 `sync --daily`，"
               "否则模拟盘推不动。")
-    if not lag and not stale:
+    if st.get("data_gate"):
+        print(f"  ⚠ 推进暂停：{st['data_gate']}")
+    elif not lag and not stale:
         print("  已追平到最新交易日。")
 
 
@@ -443,6 +463,7 @@ def main(argv=None) -> int:
     s.add_argument("--instruments", action="store_true", help="更新股票列表")
     s.add_argument("--daily", action="store_true", help="更新日线")
     s.add_argument("--index", action="store_true", help="更新指数基准")
+    s.add_argument("--calendar", action="store_true", help="同步独立 A 股交易日历")
     s.add_argument("--delisted", action="store_true",
                    help="补齐退市股历史（修正幸存者偏差，建议每季度跑一次）")
     s.add_argument("--full", action="store_true", help="重建全部历史（复权价会变，建议定期跑）")

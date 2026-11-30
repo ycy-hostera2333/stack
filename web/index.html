@@ -1074,21 +1074,26 @@ async function loadPaper(){
 /* 断链是这套东西唯一的失败模式：没人推进，记录就悄悄停在某天，不报错。
    所以两段落后（行情落后市场、模拟盘落后行情）都要摆在最上面。 */
 function renderPaperBar(){
-  const d = PP.daemon || {}, lag = (PP.list||[]).find(a=>a.account===PP.acct)?.lag_days || 0;
+  const d = PP.daemon || {}, active = (PP.list||[]).find(a=>a.account===PP.acct);
+  const lag = active?.lag_days || 0;
   const rows = [];
   if(PP.dataLag > 0) rows.push([`本地行情落后约 ${PP.dataLag} 个交易日`,
     d.sync_note ? esc(d.sync_note)
       : d.auto_sync ? '守护会自动同步'
       : '自动同步已关，需手动到「数据管理」同步', 'warn']);
-  if(lag > 0) rows.push([`模拟盘落后 ${lag} 个交易日`, '守护会自动推进', 'warn']);
+  if(lag > 0) rows.push([`模拟盘落后 ${lag} 个交易日`, '按交易日顺序推进，不跨缺口', 'warn']);
   const c = d.creating;
-  if(c && c.phase && c.phase!=='完成')
-    rows.push([`正在建立账户 ${esc(c.account)}：${esc(c.phase)}`
+  if(c && c.phase && c.phase!=='完成'){
+    const label = c.phase==='回补暂停' ? '账户' : '建立账户';
+    rows.push([`${label} ${esc(c.account)}：${esc(c.phase)}`
       + (c.total ? ` ${c.done}/${c.total}` : ''), esc(c.error||''), c.error?'err':'info']);
+  }
   const bad = Object.entries(d.advanced||{}).filter(([,v])=>typeof v==='string');
   bad.forEach(([k,v])=>rows.push([`账户 ${esc(k)} 推进失败`, esc(v), 'err']));
   if(d.error) rows.push(['守护线程出错', esc(d.error), 'err']);
-  if(!rows.length) rows.push(['已追平到最新交易日', '', 'ok']);
+  if(d.calendar_error) rows.push(['独立交易日历', esc(d.calendar_error), 'err']);
+  if(active?.data_gate) rows.push(['模拟盘暂停', esc(active.data_gate), 'err']);
+  if(!rows.length && active?.data_gate === null) rows.push(['已追平到最新交易日', '', 'ok']);
 
   const color = t => t==='err' ? 'var(--up)' : t==='warn' ? 'var(--warn)'
                    : t==='ok' ? 'var(--down)' : 'var(--accent)';
@@ -1120,6 +1125,11 @@ async function loadPaperAccount(){
     + (s.max_hold_days ? ` · 持有上限 ${s.max_hold_days} 日` : '')
     + (s.renew_ranked ? ' · 到期续持' : '') : '';
 
+  const active = PP.list?.find(a=>a.account===account);
+  if(active) {
+    active.data_gate = s.data_gate ?? null;
+    renderPaperBar();
+  }
   if(!s.days){
     $('#pp-out').innerHTML = `<div class="card dim">这个账户还没有任何净值记录。
       同步好行情之后守护会把它推进到最新。</div>`;
@@ -1260,22 +1270,23 @@ $('#pp-create').onclick = async () => {
       since:$('#pp-since').value||''});
     $('#pp-new').style.display='none'; $('#pp-name').value='';
     PP.acct = name;
-    pollPaperCreate();
+    pollPaperCreate(name);
   }catch(e){ alert(e.message); }
   finally{ btn.disabled = false; }
 };
 
 /* 回补要逐日推进，几十个交易日就是几十秒，所以建账户是后台任务 */
-function pollPaperCreate(){
+function pollPaperCreate(name){
   clearInterval(PP.timer);
-  PP.timer = setInterval(async () => {
+  const timer = setInterval(async () => {
     const d = await api('/api/paper/daemon').catch(()=>null);
-    if(!d) return;
+    if(!d || PP.timer !== timer) return;
     PP.daemon = d; renderPaperBar();
-    if(!d.creating || ['完成','失败'].includes(d.creating.phase)){
-      clearInterval(PP.timer); PP.timer = null; loadPaper();
+    if(d.creating?.account !== name || ['完成','失败','回补暂停'].includes(d.creating.phase)){
+      clearInterval(timer); PP.timer = null; loadPaper();
     }
   }, 1500);
+  PP.timer = timer;
 }
 
 /* ---------------------------------------------------- 股票池 */

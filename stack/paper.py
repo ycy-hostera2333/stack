@@ -17,13 +17,13 @@ import hashlib
 import inspect
 import json
 import re
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import pandas as pd
 
 from .config import (LOT_SIZE, buy_cost, hit_limit_down, hit_limit_up,
                      price_limit, sell_cost)
-from .data import store, universe
+from .data import session_quality, store, universe
 from .strategies import get_strategy
 from .strategies.base import blend_score_fields
 
@@ -214,7 +214,8 @@ def drop_account(account: str) -> dict:
 def reset(strategy: str = "regime_momentum", params: dict | None = None,
           cash: float = 200_000, max_positions: int = 5,
           top: int = 400, max_hold_days: int = 0,
-          account: str = DEFAULT_ACCOUNT, renew_ranked: bool = False) -> dict:
+          account: str = DEFAULT_ACCOUNT, renew_ranked: bool = False,
+          *, backfill_start: str | None = None) -> dict:
     """新建/重置一个账户。只清空该账户，其他账户不受影响。
 
     renew_ranked：到期仍在前 max_positions 名就续持，见 BacktestConfig.renew_ranked。
@@ -223,6 +224,10 @@ def reset(strategy: str = "regime_momentum", params: dict | None = None,
     _init()
     revision = _strategy_revision(get_strategy(strategy, **(params or {})))
     now = _market_now()
+    if backfill_start:
+        backfill_start = date.fromisoformat(backfill_start).isoformat()
+        if backfill_start > now.date().isoformat():
+            raise ValueError("回补起始日不能在未来")
     with store.connect() as c:
         for t in ("paper_holding", "paper_trade", "paper_equity", "paper_meta"):
             c.execute(f"DELETE FROM {t} WHERE account=?", (account,))
@@ -232,7 +237,9 @@ def reset(strategy: str = "regime_momentum", params: dict | None = None,
                 ("max_hold_days", max_hold_days),
                 ("renew_ranked", int(bool(renew_ranked))), ("last_date", ""),
                 ("created_at", now.strftime("%Y-%m-%d %H:%M:%S")),
-                ("strategy_revision", revision), ("strategy_locked_at", now.isoformat())]
+                ("strategy_revision", revision), ("strategy_locked_at", now.isoformat()),
+                ("backfill_start", backfill_start or ""),
+                ("backfill_through", _closed_through(now) if backfill_start else "")]
         c.executemany("INSERT INTO paper_meta (account,key,value) VALUES (?,?,?)",
                       [(account, k, str(v)) for k, v in meta])
     return status(account=account)
@@ -255,11 +262,28 @@ def _holdings(account: str = DEFAULT_ACCOUNT) -> dict:
             for r in rows}
 
 
+def _closed_through(now: datetime) -> str:
+    day = now.date()
+    return (day if now.time() >= _CLOSED else day - timedelta(days=1)).isoformat()
+
+
+def _pending_days(account: str, last: str, end: str) -> list[str]:
+    if last:
+        start = (date.fromisoformat(last) + timedelta(days=1)).isoformat()
+    else:
+        start = (_meta("backfill_start", "", account=account)
+                 or (_meta("created_at", "", account=account) or "")[:10])
+    if start and start > end:
+        return []
+    days = session_quality.sessions(start or None, end)
+    return days if start else days[-1:]  # 没有开户日期的老账户不静默补齐整个历史
+
+
 def advance(as_of: str | None = None, verbose: bool = True,
             account: str = DEFAULT_ACCOUNT, *, backfill: bool = False) -> dict:
     """推进一个交易日。返回当日发生的事情。
 
-    as_of 省略时取本地库里最后一个**已收盘**的交易日。已处理过的日期会跳过，
+    as_of 省略时处理第一个待推进的已收盘交易日。已处理过的日期会跳过，
     所以重复运行是安全的，不会把同一天算两遍。
     """
     _init()
@@ -267,42 +291,35 @@ def advance(as_of: str | None = None, verbose: bool = True,
         raise RuntimeError(f"账户 {account} 还没初始化，先运行：stack.cli paper init")
 
     now = _market_now()
-    today = now.date().isoformat()
-    days = store.trading_days()
-    if not days:
-        raise RuntimeError("本地没有行情数据")
-
-    if as_of is None:
-        as_of = days[-1]
-        if as_of == today and now.time() < _CLOSED:
-            as_of = days[-2] if len(days) > 1 else None
-        # 残日（同步中断留下的几行）不能拿来建仓：其余几千只会被判成停牌，
-        # 模拟盘会照着一份残缺的候选名单下单，而且不报错。
-        complete = store.last_complete_day()
-        if as_of and complete and as_of > complete:
-            as_of = complete
-    else:
-        # 显式指定日期的路径（回补、自检）同样会踩到残日：`--since` 回补会把
-        # trading_days() 里库尾那几个只有几百行的日子一并推进，照着一份残缺的
-        # 候选名单建仓，不报错。挡在这里而不是挡在每个调用方，是因为漏掉一个
-        # 调用方不会有任何症状——前向记录会照样写下来，只是内容是错的。
-        complete = store.last_complete_day()
-        if complete and as_of > complete:
-            return {"skipped": f"{as_of} 数据不完整（库内最后完整交易日 "
-                               f"{complete}），不能拿残日建仓"}
-    if as_of is None:
-        return {"skipped": "没有已收盘的交易日"}
-    if as_of > today or (as_of == today and now.time() < _CLOSED):
-        return {"skipped": f"{as_of} 尚未收盘，不能推进"}
-
+    cutoff = _closed_through(now)
     last = _meta("last_date", "", account=account)
+    if as_of is None:
+        pending = _pending_days(account, last, cutoff)
+        if not pending:
+            return {"skipped": "没有新的已收盘交易日"}
+        as_of = pending[0]
+    if as_of > cutoff:
+        return {"skipped": f"{as_of} 尚未收盘，不能推进"}
     if last and as_of <= last:
         return {"skipped": f"{as_of} 已处理过（最后处理到 {last}）"}
-
+    days = session_quality.sessions(None, as_of)
+    if not days or days[-1] != as_of:
+        return {"skipped": f"{as_of} 不在交易日历中"}
     i = days.index(as_of)
     if i == 0:
         return {"skipped": "缺少前一交易日"}
     prev = days[i - 1]
+    # 显式日期也不能越过账户待处理的交易日。历史单步测试可以给无进度、
+    # 无回补起始日的账户指定首日；正式回补则始终有持久化起点。
+    if last or _meta("backfill_start", "", account=account):
+        pending = _pending_days(account, last, as_of)
+        if not pending or pending[0] != as_of:
+            expected = pending[0] if pending else "设定的起始日"
+            raise session_quality.DataGap(f"账户 {account} 必须先处理 {expected}，不能跳到 {as_of}")
+    gap = session_quality.first_gap(prev, as_of)
+    if gap:
+        return {"skipped": gap, "data_gap": gap}
+    backfill = backfill or as_of <= (_meta("backfill_through", "", account=account) or "")
 
     strat = get_strategy(_meta("strategy", account=account),
                          **json.loads(_meta("params", "{}", account=account)))
@@ -412,7 +429,7 @@ def advance(as_of: str | None = None, verbose: bool = True,
         s = sig.get(code)
         o, pc = px_at(code, as_of, "open"), px_at(code, prev, "close")
         if s is None or o is None or pc is None:
-            events["blocked"].append(f"{code} 停牌或数据缺失，无法处理")
+            events["blocked"].append(f"{code} 未取得可用报价或信号，不能确认是否停牌")
             continue
         if h["hold_days"] < 1:
             continue
@@ -462,6 +479,7 @@ def advance(as_of: str | None = None, verbose: bool = True,
                 break
             o, pc = px_at(code, as_of, "open"), px_at(code, prev, "close")
             if o is None or pc is None:
+                events["blocked"].append(f"{code} 未取得可用报价，不能确认是否停牌")
                 continue
             name = names.get(code, code)
             if hit_limit_up(o, pc, price_limit(code, name),
@@ -548,35 +566,17 @@ def advance(as_of: str | None = None, verbose: bool = True,
 
 
 def catch_up(max_days: int = 400, verbose: bool = True,
-             account: str = DEFAULT_ACCOUNT) -> int:
-    """从上次处理到的地方**逐日**推进到最新已收盘交易日。
-
-    必须自己列出日期一天天走。这里曾经是循环调用 advance()（不带 as_of），
-    结果只推进一天就停：advance 省略 as_of 时直接取最后一个完整交易日，
-    第一次就跳到最新那天并把 last_date 设成它，第二次立刻被「已处理过」
-    的守卫挡掉，循环结束。
-
-    中间那些交易日被整段跳过，前向记录留下空洞——而 last_date 照样显示
-    「已追平到最新交易日」，从外面一点都看不出来。实测踩过：账户落后 5 个
-    交易日，跑完只推进了 1 天，09-02 到 09-07 全没了。
-    """
+             account: str = DEFAULT_ACCOUNT, *, through: str | None = None) -> int:
+    """按独立交易日历推进，在首个数据缺口停住；下次从原位置恢复。"""
     _init()
-    complete = store.last_complete_day()
-    if not complete:
-        return 0
-
-    last = _meta("last_date", "", account=account)
-    if last:
-        pending = [d for d in store.trading_days(end=complete) if d > last]
-    else:
-        # 新账户从建立之后才开始记，不回补历史，只处理最新那天
-        pending = [complete]
-
+    cutoff = _closed_through(_market_now())
+    end = min(through, cutoff) if through else cutoff
+    pending = _pending_days(account, _meta("last_date", "", account=account), end)
     n = 0
     for d in pending[:max_days]:
         ev = advance(as_of=d, verbose=False, account=account)
         if ev.get("skipped"):
-            continue
+            raise session_quality.DataGap(f"已推进 {n} 天，停在 {d}：{ev['skipped']}")
         n += 1
         if verbose and (ev["buys"] or ev["sells"]):
             print(f"  {ev['date']}  买{len(ev['buys'])} 卖{len(ev['sells'])}  "
@@ -584,37 +584,51 @@ def catch_up(max_days: int = 400, verbose: bool = True,
     return n
 
 
-def lag_days(account: str = DEFAULT_ACCOUNT) -> int:
-    """账户落后于本地库最后一个完整交易日多少个交易日。
+def resume_backfill(account: str = DEFAULT_ACCOUNT) -> int:
+    end = _meta("backfill_through", "", account=account)
+    return catch_up(max_days=100_000, verbose=False, account=account, through=end) if end else 0
 
-    断链是这套东西最大的失败模式——不报错，只是悄悄停在某一天，半年后才发现
-    前向记录只有三天。所以它必须能被查询、被显示出来。
-    """
-    last = _meta("last_date", "", account=account)
-    complete = store.last_complete_day()
-    if not complete:
+
+def lag_days(account: str = DEFAULT_ACCOUNT) -> int:
+    """未处理交易日数；无独立日历时由 status 的 data_gate 单独显示阻塞。"""
+    try:
+        return len(_pending_days(account, _meta("last_date", "", account=account),
+                                 _closed_through(_market_now())))
+    except session_quality.DataGap:
         return 0
-    if not last:
-        # 新建但一次都没推进过的账户：它从建立之后才开始记，不需要追历史。
-        # 这里曾经返回 len(days)，于是界面上显示「模拟盘落后 2108 个交易日」，
-        # 看着像坏了——而实际上 catch_up 只会推进一天（advance 在 as_of 省略时
-        # 直接取最后一个完整交易日）。落后 0 天才是实情。
-        return 0
-    days = store.trading_days(end=complete)
-    return len([d for d in days if d > last])
+
+
+def data_gate(account: str = DEFAULT_ACCOUNT) -> str | None:
+    """返回首个待推进日的阻塞原因；可以推进或没有待处理日时返回 None。"""
+    try:
+        end = _closed_through(_market_now())
+        pending = _pending_days(account, _meta("last_date", "", account=account), end)
+        if pending:
+            day = pending[0]
+            prev = session_quality.sessions(day, day, previous=1)[0]
+            return session_quality.first_gap(prev, day)
+    except session_quality.DataGap as exc:
+        return str(exc)
+    return None
 
 
 def data_lag_days() -> int:
     """本地行情落后真实市场约几个交易日。
 
-    只能估：本地库自己就是交易日历，它无从知道尚未同步的那几天是不是交易日。
-    按工作日数，不扣法定假日，所以长假之后会偏大——它的用途是提示「该同步了」，
-    不需要精确。lag_days 答的是另一半（模拟盘落后本地库几天），两段都断得了。
+    优先用独立交易日历。日历不可用时退回工作日粗估，仅用于同步提示；
+    模拟盘写账不使用这个回退口径。
     """
     complete = store.last_complete_day()
     if not complete:
         return 0
     now = _market_now()
+    cutoff = _closed_through(now)
+    if complete > cutoff:
+        return 0
+    try:
+        return sum(d > complete for d in session_quality.sessions(complete, cutoff))
+    except session_quality.DataGap:
+        pass  # 没有独立日历时仍提供旧估算，且不允许模拟盘推进
     today = pd.Timestamp(now.date())
     n = len(pd.bdate_range(pd.Timestamp(complete) + pd.Timedelta(days=1), today))
     if n and now.time() < _CLOSED:
@@ -672,6 +686,7 @@ def status(account: str = DEFAULT_ACCOUNT) -> dict:
     out["forward"] = _forward_summary(eq, init_cash)
     if out["strategy"]:
         out["lag_days"] = lag_days(account)
+        out["data_gate"] = data_gate(account)
         out["data_lag_days"] = data_lag_days()
     if not eq.empty:
         e = eq["equity"].to_numpy()
