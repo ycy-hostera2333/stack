@@ -1,4 +1,5 @@
 """Offline provenance regression tests for the paper ledger."""
+import asyncio
 import sqlite3
 import sys
 import tempfile
@@ -188,6 +189,56 @@ class PaperForwardTest(unittest.TestCase):
         self.assertIn("推进暂停", missing)
         self.assertIn("独立交易日历", missing)
         self.assertNotIn("已最新", missing)
+
+    def test_web_create_allows_another_account_while_backfill_paused(self):
+        from stack import api
+        from fastapi import HTTPException
+
+        with store.connect() as c:
+            c.execute("DELETE FROM daily WHERE date='2025-04-29'")
+
+        async def scenario():
+            loop = asyncio.get_running_loop()
+            finished = asyncio.Event()
+            worker = api._do_create_account
+
+            def create(req):
+                try:
+                    worker(req)
+                finally:
+                    loop.call_soon_threadsafe(finished.set)
+
+            def req(name, **kw):
+                return api.PaperAccountReq(account=name, strategy="ma_cross", **kw)
+
+            with patch.object(api, "_paper_daemon", {}), patch.object(api, "_do_create_account", create):
+                await api.paper_create(req("first", since="2025-04-28"))
+                await asyncio.wait_for(finished.wait(), timeout=5)
+                self.assertEqual(api._paper_daemon["creating"]["phase"], "回补暂停")
+                with self.assertRaises(HTTPException) as duplicate:
+                    await api.paper_create(req("first"))
+                self.assertEqual(duplicate.exception.status_code, 409)
+                self.assertEqual(api._paper_daemon["creating"]["phase"], "回补暂停")
+
+                finished.clear()
+                results = await asyncio.gather(
+                    api.paper_create(req("second")), api.paper_create(req("second")),
+                    return_exceptions=True,
+                )
+                await asyncio.wait_for(finished.wait(), timeout=5)
+                self.assertEqual(sum(isinstance(r, dict) and r.get("started")
+                                     for r in results), 1)
+                refused = [r for r in results if isinstance(r, HTTPException)]
+                self.assertEqual([r.status_code for r in refused], [409])
+                self.assertEqual(api._paper_daemon["creating"]["phase"], "完成")
+                first = paper.status("first")
+                self.assertEqual(first["curve"]["dates"], ["2025-04-28"])
+                self.assertIn("2025-04-29", first["data_gate"])
+                self.assertEqual(paper._meta("backfill_start", account="first"), "2025-04-28")
+                self.assertEqual(paper._meta("backfill_through", account="first"), "2025-04-30")
+                self.assertEqual(paper.status("second")["days"], 0)
+
+        self.run_at("2025-04-30 16:00", asyncio.run, scenario())
 
     def test_sync_accepts_current_and_legacy_akshare_names(self):
         rows = pd.DataFrame({"trade_date": pd.to_datetime(self.dates).date})

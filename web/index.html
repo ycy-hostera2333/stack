@@ -1083,9 +1083,11 @@ function renderPaperBar(){
       : '自动同步已关，需手动到「数据管理」同步', 'warn']);
   if(lag > 0) rows.push([`模拟盘落后 ${lag} 个交易日`, '按交易日顺序推进，不跨缺口', 'warn']);
   const c = d.creating;
-  if(c && c.phase && c.phase!=='完成')
-    rows.push([`正在建立账户 ${esc(c.account)}：${esc(c.phase)}`
+  if(c && c.phase && c.phase!=='完成'){
+    const label = c.phase==='回补暂停' ? '账户' : '建立账户';
+    rows.push([`${label} ${esc(c.account)}：${esc(c.phase)}`
       + (c.total ? ` ${c.done}/${c.total}` : ''), esc(c.error||''), c.error?'err':'info']);
+  }
   const bad = Object.entries(d.advanced||{}).filter(([,v])=>typeof v==='string');
   bad.forEach(([k,v])=>rows.push([`账户 ${esc(k)} 推进失败`, esc(v), 'err']));
   if(d.error) rows.push(['守护线程出错', esc(d.error), 'err']);
@@ -1268,22 +1270,23 @@ $('#pp-create').onclick = async () => {
       since:$('#pp-since').value||''});
     $('#pp-new').style.display='none'; $('#pp-name').value='';
     PP.acct = name;
-    pollPaperCreate();
+    pollPaperCreate(name);
   }catch(e){ alert(e.message); }
   finally{ btn.disabled = false; }
 };
 
 /* 回补要逐日推进，几十个交易日就是几十秒，所以建账户是后台任务 */
-function pollPaperCreate(){
+function pollPaperCreate(name){
   clearInterval(PP.timer);
-  PP.timer = setInterval(async () => {
+  const timer = setInterval(async () => {
     const d = await api('/api/paper/daemon').catch(()=>null);
-    if(!d) return;
+    if(!d || PP.timer !== timer) return;
     PP.daemon = d; renderPaperBar();
-    if(!d.creating || ['完成','失败'].includes(d.creating.phase)){
-      clearInterval(PP.timer); PP.timer = null; loadPaper();
+    if(d.creating?.account !== name || ['完成','失败','回补暂停'].includes(d.creating.phase)){
+      clearInterval(timer); PP.timer = null; loadPaper();
     }
   }, 1500);
+  PP.timer = timer;
 }
 
 /* ---------------------------------------------------- 股票池 */

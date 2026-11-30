@@ -801,7 +801,8 @@ async def paper_create(req: PaperAccountReq):
     except (ValueError, KeyError) as e:
         raise HTTPException(400, str(e))
     cur = _paper_daemon.get("creating")
-    if cur and cur.get("phase") not in ("完成", "失败", None):
+    # 回补暂停后工作线程已退出；已有账户的待处理区间仍保存在数据库。
+    if cur and cur.get("phase") not in ("完成", "失败", "回补暂停", None):
         raise HTTPException(409, f"正在建立账户 {cur['account']}，请稍候")
     # 检查和占位之间不能有 await：两个 await 之间的代码在事件循环里是原子的，
     # 中间一旦让出控制权，第二个请求就能在占位之前通过上面的检查，建出两个回补任务
