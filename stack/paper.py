@@ -3,7 +3,7 @@
 只有策略在开盘前已锁定、并在交易日当天收盘后写入的账本行才计作前向。
 历史回补、事后补跑和无法验证来源的旧记录都保留，但不混入前向统计。
 
-撮合口径与回测引擎完全一致：
+撮合时序与回测引擎一致；回测的股票池默认固定，模拟盘逐日筛选：
   前一交易日收盘产生信号 → 当日开盘成交 → 当日收盘计价
   涨跌停买不进/卖不出、停牌不可交易、按 A 股费率扣费、100 股整手。
 
@@ -25,7 +25,8 @@ from .config import (LOT_SIZE, buy_cost, hit_limit_down, hit_limit_up,
                      price_limit, sell_cost)
 from .data import session_quality, store, universe
 from .strategies import get_strategy
-from .strategies.base import blend_score_fields
+from .strategies import base as strategy_base
+from .strategies.base import blend_score_fields, candidate_sort_key
 
 DEFAULT_ACCOUNT = "default"
 _NAME_RE = re.compile(r"^[\w一-龥-]{1,32}$")
@@ -164,7 +165,8 @@ def _strategy_revision(strategy) -> str:
             continue
         source = vars(cls).get("_compiled_source")
         sources.append(source if source is not None else inspect.getsource(cls))
-    payload = json.dumps([sources, strategy.params], ensure_ascii=False, sort_keys=True)
+    payload = json.dumps([sources, strategy.params, strategy_base.SELECTION_POLICY_REVISION],
+                         ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -327,7 +329,7 @@ def advance(as_of: str | None = None, verbose: bool = True,
     pinned = _meta("strategy_revision", account=account)
     locked_at = _meta("strategy_locked_at", "", account=account)
     if pinned and pinned != revision:
-        raise RuntimeError(f"账户 {account} 的策略源码或有效参数已变更；请恢复原版本，"
+        raise RuntimeError(f"账户 {account} 的策略源码或有效参数已变更，或选股规则版本已更新；请恢复原版本，"
                            "或新建账户验证新版。既有记录未改动。")
     cash = float(_meta("cash", account=account))
     max_pos = int(_meta("max_positions", account=account))
@@ -339,7 +341,8 @@ def advance(as_of: str | None = None, verbose: bool = True,
 
     # ---------------- 数据：股票池 + 持仓，窗口够算指标即可 ----------------
     uni = universe.build(as_of=prev)
-    codes = set(uni["code"].tolist()[:top]) | set(holds)
+    eligible_codes = set(uni["code"].tolist()[:top])
+    codes = eligible_codes | set(holds)
     names = dict(zip(uni["code"], uni["name"]))
     need = max(600, int(strat.warmup_bars() * 1.5) + 60)
     start = (pd.Timestamp(as_of) - pd.Timedelta(days=need)).strftime("%Y-%m-%d")
@@ -363,18 +366,21 @@ def advance(as_of: str | None = None, verbose: bool = True,
                 continue
             d = strat.prepare(signal_bars)
             d.index = idx.loc[signal_bars.index]
-            sig[code] = {"entry": bool(strat.entry(d).loc[prev]),
+            eligible = code in eligible_codes
+            sig[code] = {"entry": eligible and bool(strat.entry(d).loc[prev]),
                          "exit": bool(strat.exit(d).loc[prev]),
-                         "score": float(strat.score(d).loc[prev]),
+                         "score": float(strat.score(d).loc[prev]) if eligible else 0.0,
                          "row": d.loc[prev],
                          "fields": {col: float(d.loc[prev, col])
                                     for col, _w in score_fields
-                                    if col in d.columns}}
+                                    if eligible and col in d.columns}}
         except Exception:
             continue
 
+    # 掉出股票池的持仓只用于估值和卖出，不能影响选股分数或到期续持。
+    eligible_sig = {c: v for c, v in sig.items() if c in eligible_codes}
     if score_fields:
-        _apply_score_fields(sig, score_fields)
+        _apply_score_fields(eligible_sig, score_fields)
 
     # 大盘择时
     reg = strat.market_regime(days[:i])
@@ -416,10 +422,10 @@ def advance(as_of: str | None = None, verbose: bool = True,
     # 与引擎 run() 里的 renew 逐字对应（自检「逐笔等价」盯着两边）。
     renew = None
     if renew_ranked and max_hold > 0 and regime_on:
-        elig = [(v["score"], c) for c, v in sig.items()
+        elig = [(v["score"], c) for c, v in eligible_sig.items()
                 if v["entry"] and px_at(c, as_of, "open") is not None
                 and px_at(c, prev, "close") is not None]
-        elig.sort(key=lambda x: -x[0] if x[0] == x[0] else 9e9)
+        elig.sort(key=lambda x: candidate_sort_key(*x))
         renew = {c for _, c in elig[:max_pos]}
 
     # ---------------- 1. 卖出 ----------------
@@ -465,9 +471,9 @@ def advance(as_of: str | None = None, verbose: bool = True,
     # ---------------- 2. 买入 ----------------
     slots = max_pos - len(holds)
     if regime_on and slots > 0:
-        cands = [(v["score"], c) for c, v in sig.items()
+        cands = [(v["score"], c) for c, v in eligible_sig.items()
                  if v["entry"] and c not in holds]
-        cands.sort(key=lambda x: -x[0] if x[0] == x[0] else 9e9)
+        cands.sort(key=lambda x: candidate_sort_key(*x))
         # 按今日开盘价估值（下单时只知道开盘价），停牌的按最后收盘价，
         # 与引擎 run() 的 mv_now 逐字对应
         mv = sum(h["shares"] * (px_at(c, as_of, "open")
@@ -740,8 +746,7 @@ def decay_report(account: str = DEFAULT_ACCOUNT, min_days: int = 20,
     """前向表现落在该策略历史同长度窗口分布的第几分位。
 
     **别把这读成「模拟盘 vs 回测」的对账。** 自检里那项「模拟盘与回测引擎逐笔等价」
-    已经证明两边在同一区间上完全一致，拿它们相减恒为零——做出来是个好看的、
-    零信息量的仪表盘。引擎失真该由自检去管。
+    只检查特定样本和固定股票池；历史比较仍使用起始日股票池，而非逐日复建。
 
     这里答的是另一个问题：**这个策略是不是已经死了。** 把前向那段收益放回它自己
     历史上所有等长窗口的分布里，看它排第几。同时给出同期基准的分位——如果策略

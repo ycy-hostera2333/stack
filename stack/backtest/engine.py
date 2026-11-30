@@ -22,7 +22,7 @@ import pandas as pd
 from ..config import (LOT_SIZE, buy_cost, hit_limit_down, hit_limit_up,
                       price_limit, sell_cost)
 from ..data import store
-from ..strategies.base import Strategy
+from ..strategies.base import Strategy, cross_rank
 
 
 @dataclass
@@ -233,7 +233,7 @@ def _prepare_panel(strategy: Strategy, codes: list[str], start: str, end: str,
             m = extra.get(name)
             if m is None:
                 continue
-            total += w * _cross_rank(m, arrays["valid"])
+            total += w * cross_rank(m, arrays["valid"])
             wsum += w
         arrays["score"] = total / wsum if wsum else total
         arrays["score"][~arrays["valid"]] = -9.9
@@ -259,24 +259,6 @@ def _panel_error(diag: dict) -> str:
         return (f"所选区间内每只股票的 K 线都不足 60 根（{diag['short']} 只），"
                 "算不出指标。往更早的区间回测，或先同步行情。")
     return "所选区间内没有可用数据，请先同步行情"
-
-
-def _cross_rank(mat: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """把 (股票 × 日期) 矩阵按日期逐列转成 [0,1] 的横截面百分位排名。
-
-    无效值（NaN 或当日不可交易）不参与排名，统一给 0。
-    """
-    s = mat.astype(np.float64).copy()
-    s[~valid] = np.nan
-    bad = np.isnan(s)
-    filled = np.where(bad, -np.inf, s)
-    order = np.argsort(np.argsort(filled, axis=0), axis=0).astype(np.float64)
-    n_valid = (~bad).sum(axis=0)
-    # argsort 把 -inf 排在最前，有效值的名次要减掉无效值个数
-    order -= (s.shape[0] - n_valid)[None, :]
-    pct = np.where(n_valid[None, :] > 1,
-                   order / np.maximum(n_valid[None, :] - 1, 1), 0.5)
-    return np.where(bad, 0.0, pct)
 
 
 def _benchmark(start: str, end: str, symbol: str = "IDX000300") -> pd.Series | None:
@@ -376,6 +358,7 @@ def run(strategy: Strategy, codes: list[str], start: str, end: str,
     bench_base = (float(bench.loc[dates[0]])
                   if bench is not None and dates[0] in bench.index else None)
 
+    codes_order = np.asarray(P.codes)
     for j in range(1, len(dates)):
         today = dates[j]
         op_t, cl_p = P.open[:, j], P.close[:, j - 1]
@@ -392,7 +375,7 @@ def run(strategy: Strategy, codes: list[str], start: str, end: str,
             elig = np.flatnonzero(P.entry[:, j - 1] & valid_t & valid_p)
             sc = P.score[elig, j - 1]
             sc = np.where(np.isfinite(sc), sc, -np.inf)
-            renew = set(elig[np.argsort(-sc, kind="stable")][:cfg.max_positions].tolist())
+            renew = set(elig[np.lexsort((codes_order[elig], -sc))][:cfg.max_positions].tolist())
 
         # ---------------------------------------------------- 1. 卖出
         for i in list(positions):
@@ -466,7 +449,7 @@ def run(strategy: Strategy, codes: list[str], start: str, end: str,
             if cand.size:
                 sc = P.score[cand, j - 1]
                 sc = np.where(np.isfinite(sc), sc, -np.inf)
-                cand = cand[np.argsort(-sc, kind="stable")]
+                cand = cand[np.lexsort((codes_order[cand], -sc))]
 
                 # 每仓资金按当前总资产而非初始资金，让盈利复投。
                 # 持仓按**今日开盘价**估值——下单的这一刻只知道开盘价。原来用的是
@@ -534,3 +517,4 @@ def run(strategy: Strategy, codes: list[str], start: str, end: str,
     result.metrics = compute(result.equity, result.trades, cfg.initial_cash)
     result.analytics = analytics(result.equity, result.trades, cfg.initial_cash)
     return result
+
